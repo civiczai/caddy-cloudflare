@@ -1,0 +1,102 @@
+name: Build caddy-cloudflare (GHCR)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .github/workflows/build.yml
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force rebuild even if this version tag already exists in GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-caddy-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR owner
+        id: meta
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest Caddy release and check Docker Hub base image
+        id: check
+        run: |
+          tag="$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
+          version="${tag#v}"
+          if [ -z "${version}" ] || [ "${version}" = "null" ]; then
+            echo "Failed to resolve latest Caddy version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream Caddy release: ${version}"
+
+          if ! docker manifest inspect "caddy:${version}-alpine" >/dev/null 2>&1; then
+            echo "::notice::Base image caddy:${version}-alpine is not published on Docker Hub yet; skipping."
+            echo "base_ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        if: steps.check.outputs.base_ready == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if version tag already exists in GHCR
+        id: ghcr
+        if: steps.check.outputs.base_ready == 'true'
+        run: |
+          image="ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:${{ steps.check.outputs.version }}"
+          force="${{ inputs.force || 'false' }}"
+          if [ "${force}" != "true" ] && docker manifest inspect "${image}" >/dev/null 2>&1; then
+            echo "::notice::${image} already exists in GHCR and force=false; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.base_ready == 'true' && steps.ghcr.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push multi-arch caddy-cloudflare image
+        if: steps.check.outputs.base_ready == 'true' && steps.ghcr.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            CADDY_VERSION=${{ steps.check.outputs.version }}
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:${{ steps.check.outputs.version }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:2-alpine
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.check.outputs.version }}
+            org.opencontainers.image.description=Official Caddy with github.com/caddy-dns/cloudflare plugin
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
