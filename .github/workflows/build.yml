@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        run: git clone --depth=1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Compute lowercase GHCR owner
         id: meta
