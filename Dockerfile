@@ -9,6 +9,6 @@ RUN PLUGIN_SPEC="github.com/caddy-dns/cloudflare"; \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} xcaddy build "v${CADDY_VERSION}" --with "${PLUGIN_SPEC}"
 
 FROM caddy:${CADDY_VERSION}-alpine
-ARG APK_REFRESH_KEY=""
-RUN : "${APK_REFRESH_KEY}" && apk upgrade --no-cache
+ARG APK_REFRESH_STAMP=""
+RUN : "${APK_REFRESH_STAMP}" && apk upgrade --no-cache
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
