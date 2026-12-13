@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Force rebuild even if this version tag already exists in GHCR
+        description: Force rebuild even if upstream fingerprint matches GHCR
         type: boolean
         default: false
 
@@ -36,10 +36,15 @@ jobs:
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "owner=${owner}" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve latest Caddy release and check Docker Hub base image
+      - name: Resolve latest Caddy release and upstream fingerprints
         id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
+          tag="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
           version="${tag#v}"
           if [ -z "${version}" ] || [ "${version}" = "null" ]; then
             echo "Failed to resolve latest Caddy version" >&2
@@ -48,12 +53,40 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Latest upstream Caddy release: ${version}"
 
-          if ! docker manifest inspect "caddy:${version}-alpine" >/dev/null 2>&1; then
+          base_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "caddy:${version}-alpine" 2>/dev/null | tr -d '\r\n')"
+          if [ -z "${base_digest}" ]; then
             echo "::notice::Base image caddy:${version}-alpine is not published on Docker Hub yet; skipping."
             echo "base_ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "base_ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "base_ready=true" >> "$GITHUB_OUTPUT"
+          echo "base_digest=${base_digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image digest (caddy:${version}-alpine): ${base_digest}"
+
+          builder_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "caddy:2-builder" 2>/dev/null | tr -d '\r\n')"
+          if [ -z "${builder_digest}" ]; then
+            echo "Failed to resolve caddy:2-builder manifest digest" >&2
+            exit 1
+          fi
+          echo "builder_digest=${builder_digest}" >> "$GITHUB_OUTPUT"
+          echo "Builder image digest (caddy:2-builder): ${builder_digest}"
+
+          plugin_version="$(curl -fsSL https://proxy.golang.org/github.com/caddy-dns/cloudflare/@latest | jq -r '.Version // empty')"
+          if [ -z "${plugin_version}" ]; then
+            echo "Failed to resolve latest github.com/caddy-dns/cloudflare version" >&2
+            exit 1
+          fi
+          echo "plugin_version=${plugin_version}" >> "$GITHUB_OUTPUT"
+          echo "Latest caddy-dns/cloudflare version: ${plugin_version}"
+
+          refresh_week="$(date -u +%G-W%V)"
+          echo "refresh_week=${refresh_week}" >> "$GITHUB_OUTPUT"
+          echo "Refresh week: ${refresh_week}"
+
+          fingerprint_raw="caddy=${version}|base=${base_digest}|builder=${builder_digest}|plugin=${plugin_version}|week=${refresh_week}"
+          fingerprint="$(printf '%s' "${fingerprint_raw}" | sha256sum | awk '{print $1}')"
+          echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
+          echo "Computed upstream fingerprint: ${fingerprint}"
 
       - name: Log in to GHCR
         if: steps.check.outputs.base_ready == 'true'
@@ -63,16 +96,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check if version tag already exists in GHCR
+      - name: Check if rebuild is needed
         id: ghcr
         if: steps.check.outputs.base_ready == 'true'
         run: |
           image="ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:${{ steps.check.outputs.version }}"
-          force="${{ inputs.force || 'false' }}"
-          if [ "${force}" != "true" ] && docker manifest inspect "${image}" >/dev/null 2>&1; then
-            echo "::notice::${image} already exists in GHCR and force=false; skipping build."
+          desired_fp="${{ steps.check.outputs.fingerprint }}"
+          force="false"
+          if [ "${{ inputs.force == true }}" = "true" ] || [ "${{ github.event_name == 'push' }}" = "true" ]; then
+            force="true"
+          fi
+
+          current_fp="$(docker buildx imagetools inspect --raw "${image}" 2>/dev/null | jq -r '.annotations["io.civiczai.upstream.fingerprint"] // empty')"
+
+          if [ "${force}" = "true" ]; then
+            echo "Force rebuild requested (event=${{ github.event_name }}, input.force=${{ inputs.force || false }}); building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${current_fp}" ] && [ "${current_fp}" = "${desired_fp}" ]; then
+            echo "::notice::${image} upstream fingerprint matches (${desired_fp}); skipping build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
+            echo "Upstream fingerprint changed or missing (current=${current_fp:-<none>}, desired=${desired_fp}); building."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -87,9 +131,13 @@ jobs:
           context: .
           file: Dockerfile
           platforms: linux/amd64,linux/arm64
+          pull: true
           push: true
+          no-cache: ${{ inputs.force == true }}
           build-args: |
             CADDY_VERSION=${{ steps.check.outputs.version }}
+            CLOUDFLARE_PLUGIN_VERSION=${{ steps.check.outputs.plugin_version }}
+            APK_REFRESH_KEY=${{ steps.check.outputs.refresh_week }}-${{ github.run_id }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/caddy-cloudflare:${{ steps.check.outputs.version }}
@@ -98,5 +146,11 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.check.outputs.version }}
             org.opencontainers.image.description=Official Caddy with github.com/caddy-dns/cloudflare plugin
+          annotations: |
+            index:io.civiczai.upstream.fingerprint=${{ steps.check.outputs.fingerprint }}
+            index:io.civiczai.upstream.base-digest=${{ steps.check.outputs.base_digest }}
+            index:io.civiczai.upstream.builder-digest=${{ steps.check.outputs.builder_digest }}
+            index:io.civiczai.upstream.plugin-version=${{ steps.check.outputs.plugin_version }}
+            index:io.civiczai.upstream.refresh-week=${{ steps.check.outputs.refresh_week }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

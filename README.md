@@ -15,4 +15,4 @@ Available tags:
 
 ## Automation
 
-A scheduled GitHub Actions workflow checks daily for new upstream `caddyserver/caddy` releases, verifies that `caddy:<version>-alpine` is available on Docker Hub, and builds/pushes updated multi-arch images to GHCR only when a new version is missing.
+A scheduled GitHub Actions workflow checks daily for upstream changes across Caddy releases (`caddyserver/caddy`), Docker Hub image digests (`caddy:<version>-alpine` and `caddy:2-builder`), and `github.com/caddy-dns/cloudflare` plugin versions, plus triggers a weekly Alpine `apk upgrade` refresh. Build state is tracked on the multi-arch OCI index via `io.civiczai.upstream.fingerprint` annotations so unchanged runs are skipped cleanly.
